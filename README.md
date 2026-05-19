@@ -1,0 +1,122 @@
+# SillyTavern Image Compressor
+
+Server plugin to compress PNG and JPEG images in SillyTavern user directories using [pngquant](https://pngquant.org/) and [sharp](https://sharp.pixelplumbing.com/).
+
+Compression targets per user directory:
+
+| Directory | PNG metadata | Max dimension |
+|---|---|---|
+| `data/{user}/user/images/` | Not preserved | 2048px |
+| `data/{user}/characters/` | Preserved (`chara` chunk) | None |
+
+JPEG files in both directories are re-encoded at quality 75 with mozjpeg, capped at 1920px on the longest side.
+
+## How to use
+
+Both endpoints accept a JSON body with a `user` field matching the folder name under `data/` (e.g. `"default-user"`), and both respond with a [Server-Sent Events](https://developer.mozilla.org/en-US/docs/Web/API/Server-sent_events) stream.
+
+The stream emits progress events every 50 files, followed by a single completion event:
+
+```ts
+// Sent every 50 files
+{ type: 'progress', current: number, total: number, percent: number }
+
+// Sent once at the end
+{ type: 'complete', result: CompressionResult }
+
+interface CompressionResult {
+    filesScanned: number;
+    filesSkipped: number;
+    filesCompressed: number;
+    bytesSaved: number;
+    errors: string[];
+}
+```
+
+Because the endpoints use `POST` with a request body, use `fetch` with a `ReadableStream` reader rather than `EventSource` (which only supports `GET`):
+
+```js
+const response = await fetch('/api/plugins/image-compressor/compress', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ user: 'default-user' }),
+});
+
+const reader = response.body.getReader();
+const decoder = new TextDecoder();
+let buffer = '';
+
+while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    for (const line of buffer.split('\n')) {
+        if (line.startsWith('data: ')) {
+            const event = JSON.parse(line.slice(6));
+            if (event.type === 'progress') {
+                console.log(`${event.percent}% (${event.current}/${event.total})`);
+            } else if (event.type === 'complete') {
+                console.log('Done:', event.result);
+            }
+        }
+    }
+    buffer = buffer.includes('\n') ? buffer.slice(buffer.lastIndexOf('\n') + 1) : buffer;
+}
+```
+
+### Compress
+
+`POST /api/plugins/image-compressor/compress`
+
+Runs compression, skipping any file that was already processed in a previous run. Progress is stored in `data/{user}/.compress_state.json` and saved incrementally every 500 files, so a crash mid-run won't lose all progress.
+
+```bash
+curl -X POST http://localhost:8000/api/plugins/image-compressor/compress \
+  -H "Content-Type: application/json" \
+  -d '{"user": "default-user"}'
+```
+
+### Reprocess all
+
+`POST /api/plugins/image-compressor/reprocess-all`
+
+Deletes the state file for the given user, then runs compression on every file from scratch. Use this after updating compression settings or if you want to recheck previously skipped files.
+
+```bash
+curl -X POST http://localhost:8000/api/plugins/image-compressor/reprocess-all \
+  -H "Content-Type: application/json" \
+  -d '{"user": "default-user"}'
+```
+
+## How to install
+
+1. Before you begin, make sure you set `enableServerPlugins` to `true` in the `config.yaml` file of SillyTavern.
+
+2. Open a terminal in your SillyTavern directory, then run the following:
+
+```bash
+cd plugins
+git clone https://github.com/SillyTavern/SillyTavern-Image-Compressor-Server
+cd SillyTavern-Image-Compressor-Server
+npm install
+```
+
+3. Restart the SillyTavern server.
+
+> [!NOTE]
+> `pngquant` and `sharp` ship their own platform binaries and are downloaded automatically by `npm install`. No system packages are required.
+
+## How to build
+
+Clone the repository, then run `npm install`.
+
+```bash
+# Debug build
+npm run build:dev
+# Prod build
+npm run build
+```
+
+## License
+
+AGPLv3
