@@ -96,7 +96,7 @@ curl -X POST http://localhost:8000/api/plugins/image-compressor/reprocess-all \
 
 ```bash
 cd plugins
-git clone https://github.com/SillyTavern/SillyTavern-Image-Compressor-Server
+git clone https://github.com/mjnitz02/SillyTavern-Image-Compressor-Server
 cd SillyTavern-Image-Compressor-Server
 npm install
 ```
@@ -119,4 +119,4 @@ npm run build
 
 ## License
 
-AGPLv3
+MIT

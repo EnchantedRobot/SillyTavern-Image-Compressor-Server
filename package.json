@@ -10,7 +10,7 @@
         "lint": "eslint .",
         "lint:fix": "eslint --fix ."
     },
-    "license": "AGPL-3.0-or-later",
+    "license": "MIT",
     "devDependencies": {
         "@eslint/js": "^9.0.0",
         "@types/express": "^4.17.21",
