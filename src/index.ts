@@ -302,7 +302,7 @@ async function compressJpg(
 // Plugin
 // ---------------------------------------------------------------------------
 
-const PROGRESS_INTERVAL = 10; // how often to send progress updates (in number of files)
+const PROGRESS_INTERVAL = 1; // send a progress update after every file
 
 interface FileTask {
     filePath: string;
@@ -329,6 +329,7 @@ async function buildTaskList(userDir: string): Promise<FileTask[]> {
     const targets = [
         { dir: path.join(userDir, 'user', 'images'), preserveMetadata: false, maxPngDim: 2048, jpgMaxDim: 1920 },
         { dir: path.join(userDir, 'characters'), preserveMetadata: true, maxPngDim: 0, jpgMaxDim: 1920 },
+        { dir: path.join(userDir, 'thumbnails'), preserveMetadata: false, maxPngDim: 0, jpgMaxDim: 1920 },
     ];
 
     const tasks: FileTask[] = [];

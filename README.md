@@ -8,14 +8,15 @@ Compression targets per user directory:
 |---|---|---|
 | `data/{user}/user/images/` | Not preserved | 2048px |
 | `data/{user}/characters/` | Preserved (`chara` chunk) | None |
+| `data/{user}/thumbnails/` | Not preserved | None |
 
-JPEG files in both directories are re-encoded at quality 75 with mozjpeg, capped at 1920px on the longest side.
+JPEG files in all directories are re-encoded at quality 75 with mozjpeg, capped at 1920px on the longest side.
 
 ## How to use
 
 Both endpoints accept a JSON body with a `user` field matching the folder name under `data/` (e.g. `"default-user"`), and both respond with a [Server-Sent Events](https://developer.mozilla.org/en-US/docs/Web/API/Server-sent_events) stream.
 
-The stream emits progress events every 50 files, followed by a single completion event:
+The stream emits a progress event after every file, followed by a single completion event:
 
 ```ts
 // Sent every 50 files
