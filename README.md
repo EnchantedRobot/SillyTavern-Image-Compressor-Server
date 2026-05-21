@@ -99,13 +99,13 @@ curl -X POST http://localhost:8000/api/plugins/image-compressor/reprocess-all \
 cd plugins
 git clone https://github.com/mjnitz02/SillyTavern-Image-Compressor-Server
 cd SillyTavern-Image-Compressor-Server
-npm install
+npm install --omit=dev
 ```
 
 3. Restart the SillyTavern server.
 
 > [!NOTE]
-> `pngquant` and `sharp` ship their own platform binaries and are downloaded automatically by `npm install`. No system packages are required.
+> The pre-built `dist/plugin.js` is included in the repository — **no build step is required after cloning**. `npm install --omit=dev` only installs the runtime dependencies (`sharp` and `pngquant-bin`), which ship their own platform binaries and are downloaded automatically. No system packages are required.
 
 ## How to build
 
