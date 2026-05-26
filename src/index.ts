@@ -185,6 +185,21 @@ async function collectFiles(root: string): Promise<{ pngs: string[]; jpgs: strin
 // Compression
 // ---------------------------------------------------------------------------
 
+function computeScaledDimensions(
+    w: number,
+    h: number,
+    maxDimension: number,
+    minDimension: number,
+): { newW: number; newH: number } | null {
+    if (maxDimension <= 0 || Math.max(w, h) <= maxDimension) return null;
+    let scale = maxDimension / Math.max(w, h);
+    if (minDimension > 0 && Math.min(w, h) * scale < minDimension) {
+        scale = minDimension / Math.min(w, h);
+    }
+    if (scale >= 1) return null;
+    return { newW: Math.round(w * scale), newH: Math.round(h * scale) };
+}
+
 function tmpPath(suffix: string): string {
     return path.join(os.tmpdir(), `st-imgcmp-${Date.now()}-${Math.random().toString(36).slice(2)}${suffix}`);
 }
@@ -199,6 +214,7 @@ async function compressPng(
     filePath: string,
     preserveMetadata: boolean,
     maxDimension: number,
+    minDimension: number,
     result: CompressionResult,
 ): Promise<void> {
     const originalData = await fs.promises.readFile(filePath);
@@ -211,20 +227,16 @@ async function compressPng(
     try {
         let pngquantInput = filePath;
 
-        if (maxDimension > 0) {
-            const meta = await sharp(originalData).metadata();
-            const w = meta.width ?? 0;
-            const h = meta.height ?? 0;
-            if (Math.max(w, h) > maxDimension) {
-                const scale = maxDimension / Math.max(w, h);
-                const resized = await sharp(originalData)
-                    .resize(Math.round(w * scale), Math.round(h * scale), { kernel: 'lanczos3' })
-                    .png()
-                    .toBuffer();
-                tmpResized = tmpPath('.png');
-                await fs.promises.writeFile(tmpResized, resized);
-                pngquantInput = tmpResized;
-            }
+        const meta = await sharp(originalData).metadata();
+        const dims = computeScaledDimensions(meta.width ?? 0, meta.height ?? 0, maxDimension, minDimension);
+        if (dims) {
+            const resized = await sharp(originalData)
+                .resize(dims.newW, dims.newH, { kernel: 'lanczos3' })
+                .png()
+                .toBuffer();
+            tmpResized = tmpPath('.png');
+            await fs.promises.writeFile(tmpResized, resized);
+            pngquantInput = tmpResized;
         }
 
         tmpOut = tmpPath('.png');
@@ -273,6 +285,7 @@ async function compressJpg(
     filePath: string,
     quality: number,
     maxDimension: number,
+    minDimension: number,
     result: CompressionResult,
 ): Promise<void> {
     const originalData = await fs.promises.readFile(filePath);
@@ -281,12 +294,9 @@ async function compressJpg(
     const meta = await sharp(originalData).metadata();
     let pipeline = sharp(originalData);
 
-    if (maxDimension > 0) {
-        const w = meta.width ?? 0;
-        const h = meta.height ?? 0;
-        if (Math.max(w, h) > maxDimension) {
-            pipeline = pipeline.resize(maxDimension, maxDimension, { fit: 'inside', kernel: 'lanczos3' });
-        }
+    const dims = computeScaledDimensions(meta.width ?? 0, meta.height ?? 0, maxDimension, minDimension);
+    if (dims) {
+        pipeline = pipeline.resize(dims.newW, dims.newH, { kernel: 'lanczos3' });
     }
 
     const compressed = await pipeline.jpeg({ quality, mozjpeg: true }).toBuffer();
@@ -310,6 +320,7 @@ interface FileTask {
     preserveMetadata: boolean;
     maxPngDim: number;
     jpgMaxDim: number;
+    minDim: number;
 }
 
 type ProgressSender = (current: number, total: number) => void;
@@ -327,8 +338,8 @@ function resolveUserDir(user: string): { userDir: string; status: number; error?
 
 async function buildTaskList(userDir: string): Promise<FileTask[]> {
     const targets = [
-        { dir: path.join(userDir, 'user', 'images'), preserveMetadata: false, maxPngDim: 2048, jpgMaxDim: 1920 },
-        { dir: path.join(userDir, 'characters'), preserveMetadata: true, maxPngDim: 0, jpgMaxDim: 1920 },
+        { dir: path.join(userDir, 'user', 'images'), preserveMetadata: false, maxPngDim: 2048, jpgMaxDim: 1920, minDim: 512 },
+        { dir: path.join(userDir, 'characters'), preserveMetadata: true, maxPngDim: 2048, jpgMaxDim: 1920, minDim: 512 },
     ];
 
     const tasks: FileTask[] = [];
@@ -338,8 +349,8 @@ async function buildTaskList(userDir: string): Promise<FileTask[]> {
             continue;
         }
         const { pngs, jpgs } = await collectFiles(target.dir);
-        for (const f of pngs) tasks.push({ filePath: f, type: 'png', preserveMetadata: target.preserveMetadata, maxPngDim: target.maxPngDim, jpgMaxDim: target.jpgMaxDim });
-        for (const f of jpgs) tasks.push({ filePath: f, type: 'jpg', preserveMetadata: target.preserveMetadata, maxPngDim: target.maxPngDim, jpgMaxDim: target.jpgMaxDim });
+        for (const f of pngs) tasks.push({ filePath: f, type: 'png', preserveMetadata: target.preserveMetadata, maxPngDim: target.maxPngDim, jpgMaxDim: target.jpgMaxDim, minDim: target.minDim });
+        for (const f of jpgs) tasks.push({ filePath: f, type: 'jpg', preserveMetadata: target.preserveMetadata, maxPngDim: target.maxPngDim, jpgMaxDim: target.jpgMaxDim, minDim: target.minDim });
     }
     return tasks;
 }
@@ -369,9 +380,9 @@ async function runCompression(userDir: string, onProgress?: ProgressSender): Pro
         } else {
             try {
                 if (task.type === 'png') {
-                    await compressPng(task.filePath, task.preserveMetadata, task.maxPngDim, result);
+                    await compressPng(task.filePath, task.preserveMetadata, task.maxPngDim, task.minDim, result);
                 } else {
-                    await compressJpg(task.filePath, 75, task.jpgMaxDim, result);
+                    await compressJpg(task.filePath, 75, task.jpgMaxDim, task.minDim, result);
                 }
             } catch (err) {
                 const msg = `${task.type.toUpperCase()} error ${path.basename(task.filePath)}: ${err}`;
