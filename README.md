@@ -4,13 +4,16 @@ Server plugin to compress PNG and JPEG images in SillyTavern user directories us
 
 Compression targets per user directory:
 
-| Directory | PNG metadata | Max dimension |
-|---|---|---|
-| `data/{user}/user/images/` | Not preserved | 2048px |
-| `data/{user}/characters/` | Preserved (`chara` chunk) | None |
-| `data/{user}/thumbnails/` | Not preserved | None |
+| Directory | PNG metadata | Max dimension | WEBP conversion |
+|---|---|---|---|
+| `data/{user}/user/images/` | Not preserved | 2048px | Yes |
+| `data/{user}/characters/` | Preserved (`chara` chunk) | None | Never |
 
-JPEG files in all directories are re-encoded at quality 75 with mozjpeg, capped at 1920px on the longest side.
+JPEG files in all directories are re-encoded at quality 75 with mozjpeg (progressive), capped at 1920px on the longest side.
+
+For every PNG/JPG in `user/images/`, a WEBP (quality 90) encode is tried first. If it comes out smaller than the original — true for almost all photographic/AI-generated images — the file is replaced with a same-basename `.webp` and the original is deleted. If WEBP doesn't help (e.g. small flat-color icons), the file falls back to the normal PNG/JPG compression above. `characters/` is never converted to WEBP: character cards store their JSON in a PNG `chara` text chunk, which WEBP can't carry, so converting them would corrupt the card.
+
+Converted files don't need separate tracking: once a file becomes `.webp` it's no longer picked up by the PNG/JPG scan, so it's automatically skipped on future runs. If a file is later redownloaded as PNG/JPG (e.g. after a manual re-fetch), it's treated as a fresh file — any stale `.webp` from a prior conversion at the same path is overwritten.
 
 ## How to use
 

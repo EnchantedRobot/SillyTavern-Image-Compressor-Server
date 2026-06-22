@@ -210,6 +210,32 @@ function formatBytes(n: number): string {
     return `${(n / 1024 / 1024).toFixed(1)} MB`;
 }
 
+const WEBP_QUALITY = 90;
+const WEBP_EFFORT = 6;
+
+/**
+ * Tries converting a PNG/JPG to WEBP in place (same basename, .webp extension).
+ * Overwrites any stale .webp at the destination — that only happens when the
+ * source was freshly (re)downloaded as PNG/JPG, which we treat as the newer copy.
+ * Returns true if the conversion happened (caller should skip further compression).
+ */
+async function tryConvertToWebp(filePath: string, result: CompressionResult): Promise<boolean> {
+    const originalData = await fs.promises.readFile(filePath);
+    const originalSize = originalData.length;
+
+    const webpData = await sharp(originalData).webp({ quality: WEBP_QUALITY, effort: WEBP_EFFORT }).toBuffer();
+    if (webpData.length >= originalSize) return false;
+
+    const destPath = path.join(path.dirname(filePath), `${path.parse(filePath).name}.webp`);
+    await fs.promises.writeFile(destPath, webpData);
+    await fs.promises.unlink(filePath);
+
+    result.filesCompressed++;
+    result.bytesSaved += originalSize - webpData.length;
+    console.log(chalk.green(MODULE_NAME), `WEBP ${path.basename(filePath)} -> ${path.basename(destPath)}: ${formatBytes(originalSize)} -> ${formatBytes(webpData.length)}`);
+    return true;
+}
+
 async function compressPng(
     filePath: string,
     preserveMetadata: boolean,
@@ -299,7 +325,7 @@ async function compressJpg(
         pipeline = pipeline.resize(dims.newW, dims.newH, { kernel: 'lanczos3' });
     }
 
-    const compressed = await pipeline.jpeg({ quality, mozjpeg: true }).toBuffer();
+    const compressed = await pipeline.jpeg({ quality, mozjpeg: true, progressive: true }).toBuffer();
     if (compressed.length < originalSize) {
         await fs.promises.writeFile(filePath, compressed);
         result.bytesSaved += originalSize - compressed.length;
@@ -321,6 +347,7 @@ interface FileTask {
     maxPngDim: number;
     jpgMaxDim: number;
     minDim: number;
+    allowWebp: boolean;
 }
 
 type ProgressSender = (current: number, total: number) => void;
@@ -338,8 +365,9 @@ function resolveUserDir(user: string): { userDir: string; status: number; error?
 
 async function buildTaskList(userDir: string): Promise<FileTask[]> {
     const targets = [
-        { dir: path.join(userDir, 'user', 'images'), preserveMetadata: false, maxPngDim: 2048, jpgMaxDim: 1920, minDim: 512 },
-        { dir: path.join(userDir, 'characters'), preserveMetadata: true, maxPngDim: 2048, jpgMaxDim: 1920, minDim: 512 },
+        { dir: path.join(userDir, 'user', 'images'), preserveMetadata: false, maxPngDim: 2048, jpgMaxDim: 1920, minDim: 512, allowWebp: true },
+        // characters/ must stay PNG/JPG — character cards embed their JSON in PNG text chunks, which WEBP has no equivalent for
+        { dir: path.join(userDir, 'characters'), preserveMetadata: true, maxPngDim: 2048, jpgMaxDim: 1920, minDim: 512, allowWebp: false },
     ];
 
     const tasks: FileTask[] = [];
@@ -349,8 +377,8 @@ async function buildTaskList(userDir: string): Promise<FileTask[]> {
             continue;
         }
         const { pngs, jpgs } = await collectFiles(target.dir);
-        for (const f of pngs) tasks.push({ filePath: f, type: 'png', preserveMetadata: target.preserveMetadata, maxPngDim: target.maxPngDim, jpgMaxDim: target.jpgMaxDim, minDim: target.minDim });
-        for (const f of jpgs) tasks.push({ filePath: f, type: 'jpg', preserveMetadata: target.preserveMetadata, maxPngDim: target.maxPngDim, jpgMaxDim: target.jpgMaxDim, minDim: target.minDim });
+        for (const f of pngs) tasks.push({ filePath: f, type: 'png', preserveMetadata: target.preserveMetadata, maxPngDim: target.maxPngDim, jpgMaxDim: target.jpgMaxDim, minDim: target.minDim, allowWebp: target.allowWebp });
+        for (const f of jpgs) tasks.push({ filePath: f, type: 'jpg', preserveMetadata: target.preserveMetadata, maxPngDim: target.maxPngDim, jpgMaxDim: target.jpgMaxDim, minDim: target.minDim, allowWebp: target.allowWebp });
     }
     return tasks;
 }
@@ -379,10 +407,13 @@ async function runCompression(userDir: string, onProgress?: ProgressSender): Pro
             result.filesSkipped++;
         } else {
             try {
-                if (task.type === 'png') {
-                    await compressPng(task.filePath, task.preserveMetadata, task.maxPngDim, task.minDim, result);
-                } else {
-                    await compressJpg(task.filePath, 75, task.jpgMaxDim, task.minDim, result);
+                const converted = task.allowWebp && (await tryConvertToWebp(task.filePath, result));
+                if (!converted) {
+                    if (task.type === 'png') {
+                        await compressPng(task.filePath, task.preserveMetadata, task.maxPngDim, task.minDim, result);
+                    } else {
+                        await compressJpg(task.filePath, 75, task.jpgMaxDim, task.minDim, result);
+                    }
                 }
             } catch (err) {
                 const msg = `${task.type.toUpperCase()} error ${path.basename(task.filePath)}: ${err}`;
