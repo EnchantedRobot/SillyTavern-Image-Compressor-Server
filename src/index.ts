@@ -182,6 +182,89 @@ async function collectFiles(root: string): Promise<{ pngs: string[]; jpgs: strin
 }
 
 // ---------------------------------------------------------------------------
+// Stats
+// ---------------------------------------------------------------------------
+
+type ImageKind = 'png' | 'jpg' | 'gif' | 'webp' | 'other';
+
+interface TypeStat {
+    count: number;
+    bytes: number;
+}
+
+interface DirStats {
+    totalFiles: number;
+    totalBytes: number;
+    byType: Record<ImageKind, TypeStat>;
+}
+
+function classifyExt(ext: string): ImageKind {
+    switch (ext) {
+        case '.png':
+            return 'png';
+        case '.jpg':
+        case '.jpeg':
+            return 'jpg';
+        case '.gif':
+            return 'gif';
+        case '.webp':
+            return 'webp';
+        default:
+            return 'other';
+    }
+}
+
+function emptyDirStats(): DirStats {
+    return {
+        totalFiles: 0,
+        totalBytes: 0,
+        byType: {
+            png: { count: 0, bytes: 0 },
+            jpg: { count: 0, bytes: 0 },
+            gif: { count: 0, bytes: 0 },
+            webp: { count: 0, bytes: 0 },
+            other: { count: 0, bytes: 0 },
+        },
+    };
+}
+
+async function collectDirStats(root: string): Promise<DirStats> {
+    const stats = emptyDirStats();
+    if (!fs.existsSync(root)) return stats;
+
+    async function walk(dir: string): Promise<void> {
+        let entries: fs.Dirent[];
+        try {
+            entries = await fs.promises.readdir(dir, { withFileTypes: true });
+        } catch {
+            return;
+        }
+        for (const entry of entries) {
+            const fullPath = path.join(dir, entry.name);
+            if (entry.isDirectory()) {
+                await walk(fullPath);
+            } else if (entry.isFile()) {
+                if (entry.name === STATE_FILENAME) continue;
+                let size: number;
+                try {
+                    size = (await fs.promises.stat(fullPath)).size;
+                } catch {
+                    continue;
+                }
+                const kind = classifyExt(path.extname(entry.name).toLowerCase());
+                stats.byType[kind].count++;
+                stats.byType[kind].bytes += size;
+                stats.totalFiles++;
+                stats.totalBytes += size;
+            }
+        }
+    }
+
+    await walk(root);
+    return stats;
+}
+
+// ---------------------------------------------------------------------------
 // Compression
 // ---------------------------------------------------------------------------
 
@@ -479,6 +562,19 @@ export async function init(router: Router): Promise<void> {
             console.error(chalk.red(MODULE_NAME), 'Failed to list users', err);
             return res.status(500).json({ error: 'Could not read data directory' });
         }
+    });
+
+    router.post('/stats', jsonParser, async (req, res) => {
+        const user = String(req.body?.user ?? '').trim();
+        const { userDir, status, error } = resolveUserDir(user);
+        if (error) return res.status(status).json({ error });
+
+        const [images, characters] = await Promise.all([
+            collectDirStats(path.join(userDir, 'user', 'images')),
+            collectDirStats(path.join(userDir, 'characters')),
+        ]);
+
+        return res.json({ images, characters });
     });
 
     router.post('/compress', jsonParser, async (req, res) => {

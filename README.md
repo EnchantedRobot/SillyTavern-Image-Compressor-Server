@@ -68,6 +68,31 @@ while (true) {
 }
 ```
 
+### Stats
+
+`POST /api/plugins/image-compressor/stats`
+
+Returns file counts and total bytes per directory (`images` = `user/images/`, `characters` = `characters/`), broken down by type (`png`, `jpg`, `gif`, `webp`, `other`). Plain JSON response, no SSE.
+
+```bash
+curl -X POST http://localhost:8000/api/plugins/image-compressor/stats \
+  -H "Content-Type: application/json" \
+  -d '{"user": "default-user"}'
+```
+
+```ts
+interface StatsResponse {
+    images: DirStats;
+    characters: DirStats;
+}
+
+interface DirStats {
+    totalFiles: number;
+    totalBytes: number;
+    byType: Record<'png' | 'jpg' | 'gif' | 'webp' | 'other', { count: number; bytes: number }>;
+}
+```
+
 ### Compress
 
 `POST /api/plugins/image-compressor/compress`
