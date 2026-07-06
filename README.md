@@ -2,22 +2,24 @@
 
 Server plugin to compress PNG and JPEG images in SillyTavern user directories using [pngquant](https://pngquant.org/) and [sharp](https://sharp.pixelplumbing.com/).
 
-Compression targets per user directory:
+The two directories are handled by **separate endpoints** with different goals:
 
-| Directory | PNG metadata | Max dimension | WEBP conversion |
-|---|---|---|---|
-| `data/{user}/user/images/` | Not preserved | 2048px | Yes |
-| `data/{user}/characters/` | Preserved (`chara` chunk) | None | Never |
+| Directory | Endpoint | PNG metadata | Max dimension | WEBP conversion | Card repair |
+|---|---|---|---|---|---|
+| `data/{user}/user/images/` | `/compress` | Not preserved | 2048px | Yes | No |
+| `data/{user}/characters/` | `/upgrade-characters` | Preserved (`chara`/`ccv3` chunk) | 2048px | Never | Yes |
 
-JPEG files in all directories are re-encoded at quality 75 with mozjpeg (progressive), capped at 1920px on the longest side.
+`/compress` only touches `user/images/`. Character cards are handled by `/upgrade-characters`, which compresses the image **and** upgrades/repairs the embedded card JSON in the same pass (see [Upgrade and repair characters](#upgrade-and-repair-characters)).
 
-For every PNG/JPG in `user/images/`, a WEBP (quality 90) encode is tried first. If it comes out smaller than the original — true for almost all photographic/AI-generated images — the file is replaced with a same-basename `.webp` and the original is deleted. If WEBP doesn't help (e.g. small flat-color icons), the file falls back to the normal PNG/JPG compression above. `characters/` is never converted to WEBP: character cards store their JSON in a PNG `chara` text chunk, which WEBP can't carry, so converting them would corrupt the card.
+JPEG files are re-encoded at quality 75 with mozjpeg (progressive). `characters/` is never converted to WEBP: character cards store their JSON in a PNG `chara`/`ccv3` text chunk, which WEBP can't carry, so converting them would corrupt the card.
+
+For every PNG/JPG in `user/images/`, a WEBP (quality 90) encode is tried first. If it comes out smaller than the original — true for almost all photographic/AI-generated images — the file is replaced with a same-basename `.webp` and the original is deleted. If WEBP doesn't help (e.g. small flat-color icons), the file falls back to the normal PNG/JPG compression above.
 
 Converted files don't need separate tracking: once a file becomes `.webp` it's no longer picked up by the PNG/JPG scan, so it's automatically skipped on future runs. If a file is later redownloaded as PNG/JPG (e.g. after a manual re-fetch), it's treated as a fresh file — any stale `.webp` from a prior conversion at the same path is overwritten.
 
 ## How to use
 
-Both endpoints accept a JSON body with a `user` field matching the folder name under `data/` (e.g. `"default-user"`), and both respond with a [Server-Sent Events](https://developer.mozilla.org/en-US/docs/Web/API/Server-sent_events) stream.
+The compression endpoints accept a JSON body with a `user` field matching the folder name under `data/` (e.g. `"default-user"`), and respond with a [Server-Sent Events](https://developer.mozilla.org/en-US/docs/Web/API/Server-sent_events) stream.
 
 The stream emits a progress event after every file, followed by a single completion event:
 
@@ -32,6 +34,7 @@ interface CompressionResult {
     filesScanned: number;
     filesSkipped: number;
     filesCompressed: number;
+    cardsRepaired: number; // character cards whose JSON was upgraded/repaired (0 for /compress)
     bytesSaved: number;
     errors: string[];
 }
@@ -97,7 +100,7 @@ interface DirStats {
 
 `POST /api/plugins/image-compressor/compress`
 
-Runs compression, skipping any file that was already processed in a previous run. Progress is stored in `data/{user}/.compress_state.json` and saved incrementally every 500 files, so a crash mid-run won't lose all progress.
+Compresses `user/images/` only, skipping any file that was already processed in a previous run. Progress is stored in `data/{user}/.compress_state.json` and saved incrementally every 500 files, so a crash mid-run won't lose all progress. (Character cards are handled separately by `/upgrade-characters`.)
 
 ```bash
 curl -X POST http://localhost:8000/api/plugins/image-compressor/compress \
@@ -109,10 +112,44 @@ curl -X POST http://localhost:8000/api/plugins/image-compressor/compress \
 
 `POST /api/plugins/image-compressor/reprocess-all`
 
-Deletes the state file for the given user, then runs compression on every file from scratch. Use this after updating compression settings or if you want to recheck previously skipped files.
+Deletes the `.compress_state.json` state file for the given user, then re-runs `/compress` on every image from scratch. Use this after updating compression settings or if you want to recheck previously skipped files. (Does not touch `characters/`; use `/reprocess-characters` for that.)
 
 ```bash
 curl -X POST http://localhost:8000/api/plugins/image-compressor/reprocess-all \
+  -H "Content-Type: application/json" \
+  -d '{"user": "default-user"}'
+```
+
+### Upgrade and repair characters
+
+`POST /api/plugins/image-compressor/upgrade-characters`
+
+Iterates over `characters/`, and for each card PNG **compresses the image and repairs/upgrades the embedded card JSON in a single pass**. This is a *lightweight* upgrade that only fixes things that are actually broken — it never rewrites prose, clears prompts, filters tags, or substitutes `{{char}}` for a name. Specifically it:
+
+- **Upgrades V2 → V3**: `chara_card_v2` → `chara_card_v3` (spec_version `3.0`).
+- **Backfills required V3 fields**: adds `data.group_only_greetings` (`[]`), `character_book.extensions` (`{}`), and `use_regex: false` on any `character_book` entry missing it.
+- **Normalises malformed template tokens** in all content fields except `mes_example`:
+  - `{char}` / `{user}` (single bracket) → `{{char}}` / `{{user}}`
+  - `{{Char}}` / `{{USER}}` (any case) → lowercase canonical form
+  - broken pronoun aliases `{{sub}}` `{{pos}}` `{{obj}}` `{{poss}}` `{{poss_p}}` `{{ref}}` (and single-bracket variants) → `{{user}}`
+- **Preserves everything else**, including unknown extension metadata such as `extensions.gallery_id` / `fav` and `_meta`, by mutating the decoded card in place rather than rebuilding it. Both the `chara` and `ccv3` chunks are rewritten with the repaired JSON.
+
+A card is written back whenever it changed **or** the image shrank — so a repair is never lost even when the image can't be compressed further. `cardsRepaired` in the result counts how many cards were changed. Progress uses its own `data/{user}/.repair_state.json` (independent of image compression), so a card already compressed by `/compress` in an older combined run isn't skipped before it can be repaired.
+
+```bash
+curl -X POST http://localhost:8000/api/plugins/image-compressor/upgrade-characters \
+  -H "Content-Type: application/json" \
+  -d '{"user": "default-user"}'
+```
+
+### Reprocess characters
+
+`POST /api/plugins/image-compressor/reprocess-characters`
+
+Deletes the `.repair_state.json` state file, then re-runs `/upgrade-characters` on every card from scratch. Use this after a repair-logic update or to re-check previously processed cards.
+
+```bash
+curl -X POST http://localhost:8000/api/plugins/image-compressor/reprocess-characters \
   -H "Content-Type: application/json" \
   -d '{"user": "default-user"}'
 ```
