@@ -9,6 +9,7 @@ import { promisify } from 'node:util';
 import sharp from 'sharp';
 import {
     ImageKind,
+    Chunk,
     extractTextChunks,
     injectTextChunks,
     classifyExt,
@@ -16,6 +17,7 @@ import {
     formatBytes,
     stateKey,
 } from './transforms';
+import { repairCardChunks } from './cardRepair';
 
 const execFileAsync = promisify(execFile);
 // pngquant-bin is a CommonJS module exporting the binary path; require keeps the interop simple
@@ -42,8 +44,21 @@ interface CompressionResult {
     filesScanned: number;
     filesSkipped: number;
     filesCompressed: number;
+    /** Character cards whose embedded JSON was upgraded/repaired (character flow only). */
+    cardsRepaired: number;
     bytesSaved: number;
     errors: string[];
+}
+
+function emptyResult(filesScanned: number): CompressionResult {
+    return {
+        filesScanned,
+        filesSkipped: 0,
+        filesCompressed: 0,
+        cardsRepaired: 0,
+        bytesSaved: 0,
+        errors: [],
+    };
 }
 
 // ---------------------------------------------------------------------------
@@ -51,6 +66,9 @@ interface CompressionResult {
 // ---------------------------------------------------------------------------
 
 const STATE_FILENAME = '.compress_state.json';
+// Character repair tracks its own state so a card already touched by the image
+// compressor isn't pre-skipped before it can be upgraded/repaired.
+const REPAIR_STATE_FILENAME = '.repair_state.json';
 const STATE_SAVE_INTERVAL = 500;
 
 type State = Record<string, { size: number }>;
@@ -234,33 +252,37 @@ async function tryConvertToWebp(
     return true;
 }
 
-async function compressPng(
+/**
+ * Resize (if oversized) and quantize a PNG's pixel data, returning the best
+ * image-only bytes (text chunks stripped by sharp/pngquant). `resized` reports
+ * whether we downscaled; `imageBytes` is null when neither resize nor pngquant
+ * produced usable output (i.e. leave the original pixels untouched). Callers own
+ * text-chunk handling and the decision to write.
+ */
+async function optimizePngImage(
     filePath: string,
-    preserveMetadata: boolean,
+    originalData: Buffer,
     maxDimension: number,
     minDimension: number,
-    result: CompressionResult,
-): Promise<void> {
-    const originalData = await fs.promises.readFile(filePath);
-    const originalSize = originalData.length;
-    const textChunks = preserveMetadata ? extractTextChunks(originalData) : [];
-
+): Promise<{ imageBytes: Buffer | null; resized: boolean }> {
     let tmpResized: string | null = null;
     let tmpOut: string | null = null;
 
     try {
         let pngquantInput = filePath;
+        let resized = false;
 
         const meta = await sharp(originalData).metadata();
         const dims = computeScaledDimensions(meta.width ?? 0, meta.height ?? 0, maxDimension, minDimension);
         if (dims) {
-            const resized = await sharp(originalData)
+            const resizedBuf = await sharp(originalData)
                 .resize(dims.newW, dims.newH, { kernel: 'lanczos3' })
                 .png()
                 .toBuffer();
             tmpResized = tmpPath('.png');
-            await fs.promises.writeFile(tmpResized, resized);
+            await fs.promises.writeFile(tmpResized, resizedBuf);
             pngquantInput = tmpResized;
+            resized = true;
         }
 
         tmpOut = tmpPath('.png');
@@ -278,30 +300,89 @@ async function compressPng(
         if (pngquantSucceeded && fs.existsSync(tmpOut) && fs.statSync(tmpOut).size > 0) {
             candidatePath = tmpOut;
         } else if (tmpResized) {
-            // pngquant skipped but we still need to write the resized version
+            // pngquant skipped but we still have the resized version to keep
             candidatePath = tmpResized;
         }
 
-        if (!candidatePath) return;
-
-        let candidateData: Buffer = await fs.promises.readFile(candidatePath);
-        if (textChunks.length > 0) {
-            candidateData = injectTextChunks(candidateData, textChunks);
-        }
-
-        const newSize = candidateData.length;
-        if (newSize < originalSize || tmpResized !== null) {
-            await fs.promises.writeFile(filePath, candidateData);
-            const saved = originalSize - newSize;
-            result.filesCompressed++;
-            if (saved > 0) {
-                result.bytesSaved += saved;
-                console.log(chalk.green(MODULE_NAME), `PNG  ${path.basename(filePath)}: ${formatBytes(originalSize)} -> ${formatBytes(newSize)}`);
-            }
-        }
+        const imageBytes = candidatePath ? await fs.promises.readFile(candidatePath) : null;
+        return { imageBytes, resized };
     } finally {
         if (tmpResized) await fs.promises.unlink(tmpResized).catch(() => {});
         if (tmpOut) await fs.promises.unlink(tmpOut).catch(() => {});
+    }
+}
+
+async function compressPng(
+    filePath: string,
+    preserveMetadata: boolean,
+    maxDimension: number,
+    minDimension: number,
+    result: CompressionResult,
+): Promise<void> {
+    const originalData = await fs.promises.readFile(filePath);
+    const originalSize = originalData.length;
+    const textChunks = preserveMetadata ? extractTextChunks(originalData) : [];
+
+    const { imageBytes, resized } = await optimizePngImage(filePath, originalData, maxDimension, minDimension);
+    if (!imageBytes) return;
+
+    const candidateData = textChunks.length > 0 ? injectTextChunks(imageBytes, textChunks) : imageBytes;
+
+    const newSize = candidateData.length;
+    if (newSize < originalSize || resized) {
+        await fs.promises.writeFile(filePath, candidateData);
+        const saved = originalSize - newSize;
+        result.filesCompressed++;
+        if (saved > 0) {
+            result.bytesSaved += saved;
+            console.log(chalk.green(MODULE_NAME), `PNG  ${path.basename(filePath)}: ${formatBytes(originalSize)} -> ${formatBytes(newSize)}`);
+        }
+    }
+}
+
+/**
+ * Character-card flow: repair/upgrade the embedded card JSON to V3 and compress
+ * the image in one pass. Unlike plain compression, this writes whenever the card
+ * changed — even if the image can't shrink — so the repair is never lost. The
+ * repaired (or, if unchanged, original) text chunks are always re-injected,
+ * since recompressing the pixels strips them.
+ */
+async function repairAndCompressCharacter(
+    filePath: string,
+    maxDimension: number,
+    minDimension: number,
+    result: CompressionResult,
+): Promise<void> {
+    const originalData = await fs.promises.readFile(filePath);
+    const originalSize = originalData.length;
+
+    const textChunks = extractTextChunks(originalData);
+    const repair = repairCardChunks(textChunks);
+
+    const { imageBytes, resized } = await optimizePngImage(filePath, originalData, maxDimension, minDimension);
+    const baseImage = imageBytes ?? originalData;
+
+    // Always carry the card metadata across the (re)compression.
+    const finalChunks: Chunk[] = repair.found ? repair.chunks : textChunks;
+    const candidateData = injectTextChunks(baseImage, finalChunks);
+    const newSize = candidateData.length;
+
+    const imageShrank = imageBytes !== null && newSize < originalSize;
+    if (!repair.changed && !imageShrank && !resized) return; // nothing to do
+
+    await fs.promises.writeFile(filePath, candidateData);
+
+    if (repair.changed) {
+        result.cardsRepaired++;
+        console.log(chalk.green(MODULE_NAME), `CARD ${path.basename(filePath)}: ${repair.changes.join('; ')}`);
+    }
+    const saved = originalSize - newSize;
+    if (imageShrank || resized) {
+        result.filesCompressed++;
+        if (saved > 0) {
+            result.bytesSaved += saved;
+            console.log(chalk.green(MODULE_NAME), `PNG  ${path.basename(filePath)}: ${formatBytes(originalSize)} -> ${formatBytes(newSize)}`);
+        }
     }
 }
 
@@ -376,9 +457,16 @@ interface FileTask {
     maxDim: number;
     minDim: number;
     allowWebp: boolean;
+    // Character cards: upgrade/repair the embedded JSON alongside compression.
+    repair: boolean;
 }
 
 type ProgressSender = (current: number, total: number) => void;
+
+const IMAGES_SUBDIR = ['user', 'images'];
+const CHARACTERS_SUBDIR = ['characters'];
+const DEFAULT_MAX_DIM = 2048;
+const DEFAULT_MIN_DIM = 512;
 
 function resolveUserDir(user: string): { userDir: string; status: number; error?: string } {
     if (!user || user.includes('..') || path.isAbsolute(user)) {
@@ -391,40 +479,72 @@ function resolveUserDir(user: string): { userDir: string; status: number; error?
     return { userDir, status: 200 };
 }
 
-async function buildTaskList(userDir: string): Promise<FileTask[]> {
-    const targets = [
-        { dir: path.join(userDir, 'user', 'images'), preserveMetadata: false, maxDim: 2048, minDim: 512, allowWebp: true },
-        // characters/ must stay PNG/JPG — character cards embed their JSON in PNG text chunks, which WEBP has no equivalent for
-        { dir: path.join(userDir, 'characters'), preserveMetadata: true, maxDim: 2048, minDim: 512, allowWebp: false },
-    ];
-
-    const tasks: FileTask[] = [];
-    for (const target of targets) {
-        if (!fs.existsSync(target.dir)) {
-            console.log(chalk.yellow(MODULE_NAME), `Skipping missing directory: ${target.dir}`);
-            continue;
-        }
-        const { pngs, jpgs, webps } = await collectFiles(target.dir);
-        for (const f of pngs) tasks.push({ filePath: f, type: 'png', preserveMetadata: target.preserveMetadata, maxDim: target.maxDim, minDim: target.minDim, allowWebp: target.allowWebp });
-        for (const f of jpgs) tasks.push({ filePath: f, type: 'jpg', preserveMetadata: target.preserveMetadata, maxDim: target.maxDim, minDim: target.minDim, allowWebp: target.allowWebp });
-        for (const f of webps) tasks.push({ filePath: f, type: 'webp', preserveMetadata: target.preserveMetadata, maxDim: target.maxDim, minDim: target.minDim, allowWebp: target.allowWebp });
+async function collectTasks(
+    dir: string,
+    opts: { preserveMetadata: boolean; allowWebp: boolean; repair: boolean },
+): Promise<FileTask[]> {
+    if (!fs.existsSync(dir)) {
+        console.log(chalk.yellow(MODULE_NAME), `Skipping missing directory: ${dir}`);
+        return [];
     }
-    return tasks;
+    const base = { maxDim: DEFAULT_MAX_DIM, minDim: DEFAULT_MIN_DIM, ...opts };
+    const { pngs, jpgs, webps } = await collectFiles(dir);
+    return [
+        ...pngs.map((f): FileTask => ({ filePath: f, type: 'png', ...base })),
+        ...jpgs.map((f): FileTask => ({ filePath: f, type: 'jpg', ...base })),
+        ...webps.map((f): FileTask => ({ filePath: f, type: 'webp', ...base })),
+    ];
 }
 
-async function runCompression(userDir: string, onProgress?: ProgressSender): Promise<CompressionResult> {
-    const stateFile = path.join(userDir, STATE_FILENAME);
-    const state = loadState(stateFile);
-    const tasks = await buildTaskList(userDir);
-    const total = tasks.length;
+/** `user/images/` — plain compression with WEBP conversion, no metadata to keep. */
+function buildImageTaskList(userDir: string): Promise<FileTask[]> {
+    return collectTasks(path.join(userDir, ...IMAGES_SUBDIR), {
+        preserveMetadata: false,
+        allowWebp: true,
+        repair: false,
+    });
+}
 
-    const result: CompressionResult = {
-        filesScanned: total,
-        filesSkipped: 0,
-        filesCompressed: 0,
-        bytesSaved: 0,
-        errors: [],
-    };
+/**
+ * `characters/` — cards embed their JSON in PNG text chunks (which WEBP has no
+ * equivalent for), so we never convert to WEBP; PNGs are repaired/upgraded and
+ * their metadata preserved.
+ */
+function buildCharacterTaskList(userDir: string): Promise<FileTask[]> {
+    return collectTasks(path.join(userDir, ...CHARACTERS_SUBDIR), {
+        preserveMetadata: true,
+        allowWebp: false,
+        repair: true,
+    });
+}
+
+async function processTask(task: FileTask, result: CompressionResult): Promise<void> {
+    if (task.type === 'webp') {
+        await compressWebp(task.filePath, task.maxDim, task.minDim, result);
+        return;
+    }
+    if (task.repair && task.type === 'png') {
+        await repairAndCompressCharacter(task.filePath, task.maxDim, task.minDim, result);
+        return;
+    }
+    const converted = task.allowWebp && (await tryConvertToWebp(task.filePath, task.maxDim, task.minDim, result));
+    if (converted) return;
+    if (task.type === 'png') {
+        await compressPng(task.filePath, task.preserveMetadata, task.maxDim, task.minDim, result);
+    } else {
+        await compressJpg(task.filePath, 75, task.maxDim, task.minDim, result);
+    }
+}
+
+async function runTasks(
+    userDir: string,
+    stateFile: string,
+    tasks: FileTask[],
+    onProgress?: ProgressSender,
+): Promise<CompressionResult> {
+    const state = loadState(stateFile);
+    const total = tasks.length;
+    const result = emptyResult(total);
 
     let current = 0;
     let stateSaveCounter = 0;
@@ -436,18 +556,7 @@ async function runCompression(userDir: string, onProgress?: ProgressSender): Pro
             result.filesSkipped++;
         } else {
             try {
-                if (task.type === 'webp') {
-                    await compressWebp(task.filePath, task.maxDim, task.minDim, result);
-                } else {
-                    const converted = task.allowWebp && (await tryConvertToWebp(task.filePath, task.maxDim, task.minDim, result));
-                    if (!converted) {
-                        if (task.type === 'png') {
-                            await compressPng(task.filePath, task.preserveMetadata, task.maxDim, task.minDim, result);
-                        } else {
-                            await compressJpg(task.filePath, 75, task.maxDim, task.minDim, result);
-                        }
-                    }
-                }
+                await processTask(task, result);
             } catch (err) {
                 const msg = `${task.type.toUpperCase()} error ${path.basename(task.filePath)}: ${err}`;
                 result.errors.push(msg);
@@ -469,10 +578,22 @@ async function runCompression(userDir: string, onProgress?: ProgressSender): Pro
 
     console.log(
         chalk.green(MODULE_NAME),
-        `Done — scanned: ${result.filesScanned}, skipped: ${result.filesSkipped}, compressed: ${result.filesCompressed}, saved: ${formatBytes(result.bytesSaved)}`,
+        `Done — scanned: ${result.filesScanned}, skipped: ${result.filesSkipped}, compressed: ${result.filesCompressed}, repaired: ${result.cardsRepaired}, saved: ${formatBytes(result.bytesSaved)}`,
     );
 
     return result;
+}
+
+/** Compress `user/images/` only. */
+async function runImageCompression(userDir: string, onProgress?: ProgressSender): Promise<CompressionResult> {
+    const stateFile = path.join(userDir, STATE_FILENAME);
+    return runTasks(userDir, stateFile, await buildImageTaskList(userDir), onProgress);
+}
+
+/** Upgrade + repair + compress `characters/`. */
+async function runCharacterUpgrade(userDir: string, onProgress?: ProgressSender): Promise<CompressionResult> {
+    const stateFile = path.join(userDir, REPAIR_STATE_FILENAME);
+    return runTasks(userDir, stateFile, await buildCharacterTaskList(userDir), onProgress);
 }
 
 function startSse(res: import('express').Response): (data: object) => void {
@@ -527,38 +648,59 @@ export async function init(router: Router): Promise<void> {
         return res.json({ images, characters });
     });
 
+    // Stream a compression/repair job to the client over SSE.
+    async function streamJob(
+        res: import('express').Response,
+        run: (onProgress: ProgressSender) => Promise<CompressionResult>,
+    ): Promise<void> {
+        const send = startSse(res);
+        const result = await run((current, total) => {
+            send({ type: 'progress', current, total, percent: total > 0 ? Math.round((current / total) * 100) : 100 });
+        });
+        send({ type: 'complete', result });
+        res.end();
+    }
+
+    async function clearState(userDir: string, filename: string, user: string): Promise<void> {
+        try {
+            await fs.promises.unlink(path.join(userDir, filename));
+            console.log(chalk.yellow(MODULE_NAME), `Cleared ${filename} for user: ${user}`);
+        } catch {
+            // no state file yet — that's fine
+        }
+    }
+
+    // Compress user/images/ only. Character cards are handled by /upgrade-characters.
     router.post('/compress', jsonParser, async (req, res) => {
         const user = String(req.body?.user ?? '').trim();
         const { userDir, status, error } = resolveUserDir(user);
         if (error) return res.status(status).json({ error });
-
-        const send = startSse(res);
-        const result = await runCompression(userDir, (current, total) => {
-            send({ type: 'progress', current, total, percent: Math.round((current / total) * 100) });
-        });
-        send({ type: 'complete', result });
-        return res.end();
+        return streamJob(res, (onProgress) => runImageCompression(userDir, onProgress));
     });
 
     router.post('/reprocess-all', jsonParser, async (req, res) => {
         const user = String(req.body?.user ?? '').trim();
         const { userDir, status, error } = resolveUserDir(user);
         if (error) return res.status(status).json({ error });
+        await clearState(userDir, STATE_FILENAME, user);
+        return streamJob(res, (onProgress) => runImageCompression(userDir, onProgress));
+    });
 
-        const stateFile = path.join(userDir, STATE_FILENAME);
-        try {
-            await fs.promises.unlink(stateFile);
-            console.log(chalk.yellow(MODULE_NAME), `Cleared state for user: ${user}`);
-        } catch {
-            // no state file yet — that's fine
-        }
+    // Upgrade + repair + compress characters/. Fixes broken tokens, upgrades V2
+    // cards to V3, and preserves all extension metadata.
+    router.post('/upgrade-characters', jsonParser, async (req, res) => {
+        const user = String(req.body?.user ?? '').trim();
+        const { userDir, status, error } = resolveUserDir(user);
+        if (error) return res.status(status).json({ error });
+        return streamJob(res, (onProgress) => runCharacterUpgrade(userDir, onProgress));
+    });
 
-        const send = startSse(res);
-        const result = await runCompression(userDir, (current, total) => {
-            send({ type: 'progress', current, total, percent: Math.round((current / total) * 100) });
-        });
-        send({ type: 'complete', result });
-        return res.end();
+    router.post('/reprocess-characters', jsonParser, async (req, res) => {
+        const user = String(req.body?.user ?? '').trim();
+        const { userDir, status, error } = resolveUserDir(user);
+        if (error) return res.status(status).json({ error });
+        await clearState(userDir, REPAIR_STATE_FILENAME, user);
+        return streamJob(res, (onProgress) => runCharacterUpgrade(userDir, onProgress));
     });
 
     console.log(chalk.green(MODULE_NAME), 'Plugin loaded!');
